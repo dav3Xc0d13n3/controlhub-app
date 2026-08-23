@@ -279,10 +279,10 @@ dependencies {
     implementation("com.tailscale:tailscale-client-android:1.62.0")
 
     // ── Server Monitoring ──────────────────────────────────────────────
-    implementation("io.ktor:ktor-client-core:2.3.12")
-    implementation("io.ktor:ktor-client-okhttp:2.3.12")
-    implementation("io.ktor:ktor-client-content-negotiation:2.3.12")
-    implementation("io.ktor:ktor-serialization-kotlinx-json:2.3.12")
+    implementation("io.ktor:ktor-client-core:3.5.2")
+    implementation("io.ktor:ktor-client-okhttp:3.5.2")
+    implementation("io.ktor:ktor-client-content-negotiation:3.5.2")
+    implementation("io.ktor:ktor-serialization-kotlinx-json:3.5.2")
 
     // ── Charts / Graphs (monitoring dashboards) ────────────────────────
     implementation("com.patrykandpatrick.vico:compose-m3:2.0.0-alpha.20")
