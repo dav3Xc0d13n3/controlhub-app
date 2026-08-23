@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ControlHub</string>
+    <string name="app_name_full">ControlHub — Remote Desktop, Terminal &amp; Server Monitor</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_connections">Connections</string>
+    <string name="nav_terminal">Terminal</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_monitoring">Monitoring</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Connection types -->
+    <string name="conn_ssh">SSH</string>
+    <string name="conn_rdp">RDP</string>
+    <string name="conn_sftp">SFTP</string>
+    <string name="conn_tailscale">Tailscale</string>
+    <string name="conn_lan">Local Network</string>
+
+    <!-- Actions -->
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_add_connection">Add Connection</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_ssh">SSH Sessions</string>
+    <string name="notification_channel_monitoring">Server Monitoring</string>
+    <string name="notification_channel_connections">Connection Alerts</string>
+
+    <!-- Security -->
+    <string name="biometric_prompt_title">Authenticate</string>
+    <string name="biometric_prompt_subtitle">Use your fingerprint to unlock ControlHub</string>
+    <string name="vault_locked">Vault is locked</string>
+
+    <!-- Errors -->
+    <string name="error_connection_failed">Connection failed</string>
+    <string name="error_timeout">Connection timed out</string>
+    <string name="error_auth_failed">Authentication failed</string>
+    <string name="error_network">Network error</string>
+</resources>

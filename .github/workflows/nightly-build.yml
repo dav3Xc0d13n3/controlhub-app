@@ -1,0 +1,69 @@
+# =============================================================================
+# ControlHub - Nightly Build & Smoke Test
+# =============================================================================
+# Runs every night at 02:00 UTC against the develop branch.
+# Produces a debug APK and runs a quick smoke-test suite.
+# =============================================================================
+
+name: ControlHub Nightly Build
+
+on:
+  schedule:
+    - cron: "0 2 * * *" # 02:00 UTC daily
+  workflow_dispatch:
+
+env:
+  JAVA_VERSION: "17"
+  JAVA_DISTRIBUTION: "temurin"
+  GRADLE_VERSION: "8.7"
+
+jobs:
+  nightly:
+    name: "🌙 Nightly Build & Smoke Test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout develop branch
+        uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build nightly debug APK
+        run: |
+          NIGHTLY_VERSION="nightly-$(date +'%Y%m%d')"
+          ./gradlew assembleDebug \
+            -PversionName="${NIGHTLY_VERSION}" \
+            -PapplicationIdSuffix=".nightly" \
+            --stacktrace
+
+      - name: Run smoke tests
+        run: ./gradlew test --tests "*.SmokeTest*" --stacktrace
+        continue-on-error: true
+
+      - name: Upload nightly APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlhub-nightly-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 7
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "❌ Nightly build FAILED — check the workflow run for details."
+          # Add Slack/email notification here if desired

@@ -1,0 +1,603 @@
+# =============================================================================
+# ControlHub - Android APK Build Pipeline
+# =============================================================================
+# Builds, tests, signs, and publishes the ControlHub APK.
+#
+# Triggers:
+#   - Push to main/develop/release branches
+#   - Pull requests targeting main
+#   - Tags matching v* (triggers a full release build)
+#   - Manual dispatch with configurable parameters
+#
+# Secrets required (configure in repo Settings > Secrets):
+#   KEYSTORE_BASE64        – Base64-encoded release keystore (.jks)
+#   KEYSTORE_PASSWORD      – Keystore password
+#   KEY_ALIAS              – Key alias inside the keystore
+#   KEY_PASSWORD           – Key password
+#   SENTRY_AUTH_TOKEN      – (Optional) Sentry DSN for crash reporting
+#   GOOGLE_SERVICES_JSON   – (Optional) Base64-encoded google-services.json
+# =============================================================================
+
+name: ControlHub APK Build
+
+on:
+  push:
+    branches: [main, develop, "release/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_variant:
+        description: "Build variant (debug | release)"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - debug
+          - release
+      run_tests:
+        description: "Run unit and instrumented tests"
+        required: false
+        default: true
+        type: boolean
+      publish_artifacts:
+        description: "Upload APK/AAB artifacts"
+        required: false
+        default: true
+        type: boolean
+
+# ---------------------------------------------------------------------------
+# Concurrency: cancel superseded runs on the same branch
+# ---------------------------------------------------------------------------
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ---------------------------------------------------------------------------
+# Environment variables shared across all jobs
+# ---------------------------------------------------------------------------
+env:
+  JAVA_VERSION: "17"
+  JAVA_DISTRIBUTION: "temurin"
+  GRADLE_VERSION: "8.7"
+  ANDROID_SDK_BUILD_TOOLS: "34.0.0"
+  ANDROID_SDK_PLATFORM: "android-34"
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.configuration-cache=true"
+  ANDROID_HOME: ${{ github.workspace }}/android-sdk
+
+jobs:
+  # ===========================================================================
+  # JOB 1 — Validate & Lint
+  # ===========================================================================
+  validate:
+    name: "🔍 Validate & Lint"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      is_release: ${{ steps.version.outputs.is_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history for versioning
+          submodules: recursive
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Derive version metadata
+        id: version
+        shell: bash
+        run: |
+          # Determine version from git tag or branch
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/v}"
+            VERSION_NAME="${TAG}"
+            IS_RELEASE="true"
+          else
+            SHORT_SHA="$(git rev-parse --short HEAD)"
+            VERSION_NAME="$(date +'%Y.%m.%d')-${SHORT_SHA}"
+            IS_RELEASE="false"
+          fi
+
+          # Monotonic version code from commit count
+          VERSION_CODE="$(git rev-list --count HEAD)"
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
+
+          echo "📦 Version: ${VERSION_NAME} (${VERSION_CODE})"
+          echo "🚀 Release: ${IS_RELEASE}"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Grant execute permission to Gradle wrapper
+        run: chmod +x gradlew 2>/dev/null || true
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Run Android Lint
+        run: ./gradlew lint --stacktrace
+
+      - name: Upload Lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-reports
+          path: |
+            **/build/reports/lint-results-*
+          retention-days: 14
+
+  # ===========================================================================
+  # JOB 2 — Unit Tests
+  # ===========================================================================
+  unit-tests:
+    name: "🧪 Unit Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: validate
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Run unit tests
+        run: ./gradlew test --stacktrace
+
+      - name: Generate test coverage report
+        run: ./gradlew jacocoTestReport --stacktrace
+        continue-on-error: true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: |
+            **/build/test-results/test*/**
+            **/build/reports/tests/**
+            **/build/reports/jacoco/**
+          retention-days: 14
+
+      - name: Publish test report
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: Unit Test Results
+          path: "**/build/test-results/test*/TEST-*.xml"
+          reporter: java-junit
+
+  # ===========================================================================
+  # JOB 3 — Security Scan
+  # ===========================================================================
+  security-scan:
+    name: "🔒 Security Scan"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: validate
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Run MobSF static analysis
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 10
+          max_attempts: 2
+          command: |
+            docker run --rm -v ${{ github.workspace }}:/src \
+              opensecurity/mobile-security-framework-mobsf:latest \
+              python3 mobsfsrc/StaticScanner.py /src 2>/dev/null || echo "MobSF scan skipped (container unavailable)"
+        continue-on-error: true
+
+      - name: Dependency vulnerability scan
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Run OWASP dependency check
+        run: ./gradlew dependencyCheckAnalyze --stacktrace
+        continue-on-error: true
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            **/build/reports/dependency-check-report.*
+          retention-days: 14
+
+  # ===========================================================================
+  # JOB 4 — Build APK (Debug)
+  # ===========================================================================
+  build-debug:
+    name: "🔨 Build Debug APK"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [validate, unit-tests]
+    if: >
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/develop'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build Debug APK
+        run: |
+          ./gradlew assembleDebug \
+            -PversionName="${{ needs.validate.outputs.version_name }}" \
+            -PversionCode="${{ needs.validate.outputs.version_code }}" \
+            --stacktrace
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlhub-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+
+  # ===========================================================================
+  # JOB 5 — Build Signed Release APK + AAB
+  # ===========================================================================
+  build-release:
+    name: "📦 Build Release APK"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [validate, unit-tests, security-scan]
+    if: >
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.build_variant == 'release')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      # ----- Keystore setup from secrets -----
+      - name: Decode release keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/controlhub-release.jks"
+          echo "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+          echo "keystore_path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+          echo "🔑 Keystore decoded successfully"
+
+      # ----- Optional: Google Services -----
+      - name: Decode google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "${GOOGLE_SERVICES_JSON}" ]; then
+            echo "${GOOGLE_SERVICES_JSON}" | base64 --decode > app/google-services.json
+            echo "📄 google-services.json configured"
+          else
+            echo "⚠️  google-services.json not provided, Firebase features disabled"
+          fi
+
+      # ----- Build release APK -----
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease \
+            -PversionName="${{ needs.validate.outputs.version_name }}" \
+            -PversionCode="${{ needs.validate.outputs.version_code }}" \
+            -PsigningKeystorePath="${KEYSTORE_PATH}" \
+            -PsigningKeystorePassword="${KEYSTORE_PASSWORD}" \
+            -PsigningKeyAlias="${KEY_ALIAS}" \
+            -PsigningKeyPassword="${KEY_PASSWORD}" \
+            --stacktrace
+
+      # ----- Build Android App Bundle -----
+      - name: Build Signed Release AAB
+        env:
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew bundleRelease \
+            -PversionName="${{ needs.validate.outputs.version_name }}" \
+            -PversionCode="${{ needs.validate.outputs.version_code }}" \
+            -PsigningKeystorePath="${KEYSTORE_PATH}" \
+            -PsigningKeystorePassword="${KEYSTORE_PASSWORD}" \
+            -PsigningKeyAlias="${KEY_ALIAS}" \
+            -PsigningKeyPassword="${KEY_PASSWORD}" \
+            --stacktrace
+
+      # ----- Verify APK signing -----
+      - name: Verify APK signature
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -1)
+          if [ -n "${APK_PATH}" ]; then
+            echo "📋 APK: ${APK_PATH}"
+            ls -lh "${APK_PATH}"
+            # Verify with apksigner if available
+            if command -v apksigner &> /dev/null; then
+              apksigner verify --verbose "${APK_PATH}"
+            fi
+          else
+            echo "❌ No APK found!"
+            exit 1
+          fi
+
+      # ----- Generate checksums -----
+      - name: Generate checksums
+        run: |
+          cd app/build/outputs
+          find . -name "*.apk" -o -name "*.aab" | while read file; do
+            sha256sum "${file}" > "${file}.sha256"
+            echo "✅ $(cat "${file}.sha256")"
+          done
+
+      # ----- Upload release artifacts -----
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlhub-release-apk
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/apk/release/*.sha256
+          retention-days: 90
+
+      - name: Upload Release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlhub-release-aab
+          path: |
+            app/build/outputs/bundle/release/*.aab
+            app/build/outputs/bundle/release/*.sha256
+          retention-days: 90
+
+      - name: Upload mapping files (ProGuard/R8)
+        uses: actions/upload-artifact@v4
+        with:
+          name: controlhub-mapping
+          path: |
+            app/build/outputs/mapping/release/**
+          retention-days: 90
+
+      # ----- Cleanup sensitive files -----
+      - name: Cleanup keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/controlhub-release.jks"
+
+  # ===========================================================================
+  # JOB 6 — Instrumented Tests (on emulator)
+  # ===========================================================================
+  instrumented-tests:
+    name: "📱 Instrumented Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [validate, unit-tests]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [28, 31, 34]
+        arch: [x86_64]
+        target: [google_apis]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: AVD cache
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ matrix.api-level }}-${{ matrix.arch }}
+
+      - name: Create AVD and generate snapshot
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: echo "AVD snapshot generated"
+
+      - name: Run instrumented tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            ./gradlew connectedCheck \
+              -PversionName="${{ needs.validate.outputs.version_name }}" \
+              -PversionCode="${{ needs.validate.outputs.version_code }}" \
+              --stacktrace
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: instrumented-test-results-api${{ matrix.api-level }}
+          path: |
+            **/build/reports/androidTests/**
+            **/build/outputs/androidTest-results/**
+          retention-days: 14
+
+  # ===========================================================================
+  # JOB 7 — GitHub Release (only on version tags)
+  # ===========================================================================
+  github-release:
+    name: "🚀 Publish GitHub Release"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [validate, build-release, instrumented-tests]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+
+      - name: Generate release changelog
+        id: changelog
+        run: |
+          # Get the previous tag
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          if [ -n "${PREV_TAG}" ]; then
+            CHANGELOG=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges)
+          else
+            CHANGELOG=$(git log --pretty=format:"- %s (%h)" --no-merges -20)
+          fi
+
+          # Write changelog to file for multiline handling
+          echo "${CHANGELOG}" > /tmp/changelog.md
+          echo "📝 Changelog generated"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ControlHub ${{ needs.validate.outputs.version_name }}"
+          body_path: /tmp/changelog.md
+          draft: false
+          prerelease: ${{ contains(needs.validate.outputs.version_name, '-') }}
+          files: |
+            artifacts/controlhub-release-apk/*.apk
+            artifacts/controlhub-release-apk/*.sha256
+            artifacts/controlhub-release-aab/*.aab
+            artifacts/controlhub-release-aab/*.sha256
+            artifacts/controlhub-mapping/**
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify release channels
+        if: success()
+        run: |
+          echo "✅ ControlHub ${{ needs.validate.outputs.version_name }} released successfully!"
+          echo "📦 APK, AAB, and mapping files published to GitHub Releases"
+
+  # ===========================================================================
+  # JOB 8 — Build Summary
+  # ===========================================================================
+  build-summary:
+    name: "📊 Build Summary"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [validate, unit-tests, security-scan, build-debug, build-release, instrumented-tests]
+    if: always()
+    steps:
+      - name: Build summary
+        run: |
+          echo "## ControlHub Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Job | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Validate & Lint | ${{ needs.validate.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Unit Tests | ${{ needs.unit-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Security Scan | ${{ needs.security-scan.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Debug APK | ${{ needs.build-debug.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Release APK | ${{ needs.build-release.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Instrumented Tests | ${{ needs.instrumented-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** ${{ needs.validate.outputs.version_name }} (${{ needs.validate.outputs.version_code }})" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY

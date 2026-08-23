@@ -1,0 +1,54 @@
+# =============================================================================
+# ControlHub - Dependency Update Checker
+# =============================================================================
+# Weekly scan for outdated or vulnerable dependencies.
+# Opens a PR automatically when updates are available.
+# =============================================================================
+
+name: Dependency Updates
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  dependency-update:
+    name: "📦 Check Dependency Updates"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Generate dependency update report
+        run: ./gradlew dependencyUpdates --stacktrace
+        continue-on-error: true
+
+      - name: Upload dependency report
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-update-report
+          path: build/reports/dependencyUpdates/**
+          retention-days: 30
+
+      - name: Run Dependabot-style check
+        uses: dependabot/fetch-metadata@v2
+        if: false # Enable when Dependabot is configured
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
